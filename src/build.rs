@@ -7,8 +7,26 @@ use crate::category;
 use crate::format::{self, put, put_signed, Meta, Sec, Writer, CELL, ENT_BLOCK, NONE, PFX_KEY, PFX_MIN_WORDS, PFX_TOP};
 use crate::text;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::hash::BuildHasherDefault;
 use std::io;
 use std::path::Path;
+
+/// Fast hasher for the builder's maps (never iterated, so the shard is unchanged).
+#[derive(Default)]
+struct Fx(u64);
+impl std::hash::Hasher for Fx {
+    fn write(&mut self, b: &[u8]) {
+        for c in b.chunks(8) {
+            let mut w = [0u8; 8];
+            w[..c.len()].copy_from_slice(c);
+            self.0 = (self.0.rotate_left(5) ^ u64::from_le_bytes(w)).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+        }
+    }
+    fn finish(&self) -> u64 {
+        self.0.rotate_left(26)
+    }
+}
+type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Kind {
@@ -68,7 +86,7 @@ pub struct RegisterStreet {
 
 #[derive(Default)]
 struct Interner {
-    map: HashMap<Box<str>, u32>,
+    map: FxMap<Box<str>, u32>,
     list: Vec<Box<str>>,
 }
 impl Interner {
@@ -156,13 +174,13 @@ pub struct Builder {
     strs: Interner,
     keys: Interner,
     classes: Vec<(u32, u32)>,
-    class_at: HashMap<(u32, u32), u32>,
+    class_at: FxMap<(u32, u32), u32>,
     adms: Vec<[u32; 6]>,
-    adm_at: HashMap<[u32; 6], u32>,
+    adm_at: FxMap<[u32; 6], u32>,
     drafts: Vec<Draft>,
     houses: Vec<House>,
-    street_at: HashMap<(u32, u32, u32), u32>,
-    by_name: HashMap<u32, Vec<u32>>,
+    street_at: FxMap<(u32, u32, u32), u32>,
+    by_name: FxMap<u32, Vec<u32>>,
 }
 
 fn e7(v: f64) -> i32 {
@@ -195,13 +213,13 @@ impl Builder {
             strs: Interner::new(),
             keys: Interner::new(),
             classes: Vec::new(),
-            class_at: HashMap::new(),
+            class_at: FxMap::default(),
             adms: Vec::new(),
-            adm_at: HashMap::new(),
+            adm_at: FxMap::default(),
             drafts: Vec::new(),
             houses: Vec::new(),
-            street_at: HashMap::new(),
-            by_name: HashMap::new(),
+            street_at: FxMap::default(),
+            by_name: FxMap::default(),
         }
     }
     pub fn is_empty(&self) -> bool {
@@ -619,8 +637,8 @@ impl Builder {
 
     pub fn finish(mut self, out: &Path, built: &str) -> io::Result<Stats> {
         self.attach_houses();
-        self.street_at = HashMap::new();
-        self.by_name = HashMap::new();
+        self.street_at = FxMap::default();
+        self.by_name = FxMap::default();
         let langs = self.langs;
         let strs = &self.strs;
         let classes = &self.classes;
