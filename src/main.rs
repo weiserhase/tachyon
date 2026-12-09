@@ -21,10 +21,8 @@ use tachyon::{dump, format, load, osm, register_at, search, serve, text, world};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-thread_local! {
-    /// the shard files this run has written
-    static FRESH: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
-}
+/// the shard files this run has written
+static FRESH: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
 fn arg(args: &[String], k: &str) -> Option<String> {
     args.iter().position(|a| a == k).and_then(|i| args.get(i + 1).cloned())
@@ -57,7 +55,7 @@ fn sanitize_cc(raw: &str) -> String {
 }
 
 fn prune_stale_parts(out: &Path) {
-    let fresh: Vec<PathBuf> = FRESH.with(|f| f.borrow().clone());
+    let fresh: Vec<PathBuf> = FRESH.lock().unwrap().clone();
     let mut built_ccs: std::collections::HashSet<String> = std::collections::HashSet::new();
     for p in &fresh {
         if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
@@ -80,6 +78,41 @@ fn prune_stale_parts(out: &Path) {
     }
 }
 
+const BATCH: usize = 4096;
+
+/// A builder on its own thread; runs `then` once all batches are added.
+struct Worker<T> {
+    tx: std::sync::mpsc::SyncSender<Vec<Place>>,
+    handle: std::thread::JoinHandle<T>,
+}
+impl<T: Send + 'static> Worker<T> {
+    fn start(mut b: Builder, then: impl FnOnce(Builder) -> T + Send + 'static) -> Worker<T> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<Place>>(16);
+        let handle = std::thread::Builder::new()
+            .name(format!("build {}", b.cc))
+            .stack_size(8 << 20)
+            .spawn(move || {
+                for batch in rx {
+                    for p in &batch {
+                        b.add(p);
+                    }
+                }
+                then(b)
+            })
+            .expect("a builder thread");
+        Worker { tx, handle }
+    }
+    fn send(&self, batch: Vec<Place>) {
+        if !batch.is_empty() {
+            self.tx.send(batch).expect("a shard's builder stopped");
+        }
+    }
+    fn close(self) -> std::thread::JoinHandle<T> {
+        drop(self.tx);
+        self.handle
+    }
+}
+
 fn finish(b: Builder, out: &Path, stamp: &str) {
     if b.is_empty() {
         return;
@@ -91,13 +124,17 @@ fn finish(b: Builder, out: &Path, stamp: &str) {
         std::process::exit(1);
     }
     // (a country that comes a second time in a dump that is not sorted gets a second file)
-    let mut file = out.join(format!("{cc}.idx"));
-    let mut part = 2;
-    while file.exists() && FRESH.with(|f| f.borrow().contains(&file)) {
-        file = out.join(format!("{cc}.{part}.idx"));
-        part += 1;
-    }
-    FRESH.with(|f| f.borrow_mut().push(file.clone()));
+    let file = {
+        let mut fresh = FRESH.lock().unwrap();
+        let mut file = out.join(format!("{cc}.idx"));
+        let mut part = 2;
+        while fresh.contains(&file) {
+            file = out.join(format!("{cc}.{part}.idx"));
+            part += 1;
+        }
+        fresh.push(file.clone());
+        file
+    };
     match b.finish(&file, stamp) {
         Ok(s) => eprintln!(
             "{cc}: {} entries ({} places, {} streets of which {} parts of a town, {} objects), {} house numbers, {} words, {} MB, written in {:.1} s",
@@ -183,8 +220,13 @@ fn build(args: &[String]) {
         }
     };
     let t = Instant::now();
-    let mut world = flag(args, "--world").then(|| Builder::new("world", 0));
-    let mut cur: Option<Builder> = None;
+    // one builder thread per shard, so a country finishes while the next is read
+    let jobs = (threads / 2).clamp(2, 8);
+    let world = flag(args, "--world").then(|| Worker::start(Builder::new("world", 0), |b| b));
+    let mut world_batch: Vec<Place> = Vec::new();
+    let mut cur: Option<(String, Worker<()>)> = None;
+    let mut batch: Vec<Place> = Vec::with_capacity(BATCH);
+    let mut running: std::collections::VecDeque<std::thread::JoinHandle<()>> = Default::default();
     let mut done: Vec<String> = Vec::new();
     let mut date = String::new();
     let mut countries = std::collections::BTreeMap::new();
@@ -201,10 +243,14 @@ fn build(args: &[String]) {
             if only.as_ref().is_some_and(|o| !o.contains(&p.cc)) {
                 return;
             }
-            if cur.as_ref().is_none_or(|b| b.cc != p.cc) {
-                if let Some(b) = cur.take() {
-                    done.push(b.cc.clone());
-                    finish(b, &out, &stamp);
+            if cur.as_ref().is_none_or(|c| c.0 != p.cc) {
+                if let Some((cc, w)) = cur.take() {
+                    done.push(cc);
+                    w.send(std::mem::take(&mut batch));
+                    running.push_back(w.close());
+                }
+                while running.len() >= jobs {
+                    running.pop_front().unwrap().join().expect("a shard's builder");
                 }
                 if done.contains(&p.cc) {
                     eprintln!("the dump is not sorted by country: {} comes again and gets another shard", p.cc);
@@ -230,29 +276,43 @@ fn build(args: &[String]) {
                         }
                     }
                 }
-                cur = Some(b);
+                let (out, stamp) = (out.clone(), stamp.clone());
+                cur = Some((p.cc.clone(), Worker::start(b, move |b| finish(b, &out, &stamp))));
             }
             if p.cc == "at" && p.city == "Wien" {
                 if let Some(d) = register_at::wien_district(&p.postcode) {
                     p.district = d.to_string();
                 }
             }
-            if let Some(w) = world.as_mut() {
+            if let Some(w) = world.as_ref() {
                 if worldwide(&p) {
                     let mut q = p.clone();
                     q.housenumber.clear();
                     q.street.clear();
-                    w.add(&q);
+                    q.keys = None;
+                    world_batch.push(q);
+                    if world_batch.len() >= BATCH {
+                        w.send(std::mem::take(&mut world_batch));
+                    }
                 }
             }
-            cur.as_mut().unwrap().add(&p);
+            batch.push(p);
+            if batch.len() >= BATCH {
+                cur.as_ref().unwrap().1.send(std::mem::replace(&mut batch, Vec::with_capacity(BATCH)));
+            }
         }
     });
     let (lines, bad) = res.expect("reading the dump");
-    if let Some(b) = cur.take() {
-        finish(b, &out, &stamp);
+    if let Some((_, w)) = cur.take() {
+        w.send(batch);
+        running.push_back(w.close());
     }
-    if let Some(mut w) = world {
+    for h in running {
+        h.join().expect("a shard's builder");
+    }
+    if let Some(w) = world {
+        w.send(world_batch);
+        let mut w = w.close().join().expect("the world shard's builder");
         w.data_date = date.clone();
         w.sources.push("OpenStreetMap (ODbL) via a Photon dump".into());
         w.countries = countries.clone();
