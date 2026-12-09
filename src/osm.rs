@@ -697,6 +697,7 @@ fn to_place(
         atype: atype.to_string(),
         lang_names,
         lines: Vec::new(),
+        keys: None,
     })
 }
 

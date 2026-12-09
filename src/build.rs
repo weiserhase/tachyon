@@ -71,6 +71,21 @@ pub struct Place {
     pub lang_names: Vec<(u8, String)>,
     /// simplified street polylines in 1e-5 degree units (for reverse geocoding)
     pub lines: Vec<Vec<(i32, i32)>>,
+    /// (languages, street key, first-name key), computed on a reading thread
+    pub keys: Option<Box<(u32, String, String)>>,
+}
+
+impl Place {
+    pub fn precompute_keys(&mut self, langs: u32) {
+        let house = !self.housenumber.is_empty() && !self.street.is_empty();
+        let street = self.kind == Kind::Street && self.names.first().is_some_and(|n| !n.is_empty());
+        if !house && !street {
+            return;
+        }
+        let ks = if house { street_key_text(&self.street, langs) } else { String::new() };
+        let kn = if street { street_key_text(&self.names[0], langs) } else { String::new() };
+        self.keys = Some(Box::new((langs, ks, kn)));
+    }
 }
 
 /// A street of an address register with all its house numbers.
@@ -200,6 +215,9 @@ fn leading(h: &str) -> u32 {
 pub fn norm_num(s: &str) -> String {
     s.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect()
 }
+pub fn street_key_text(name: &str, langs: u32) -> String {
+    text::words(name, langs).join(" ")
+}
 
 impl Builder {
     pub fn new(cc: &str, langs: u32) -> Builder {
@@ -247,8 +265,15 @@ impl Builder {
         self.adms.len() as u32 - 1
     }
     fn street_key(&mut self, name: &str) -> u32 {
-        let k = text::words(name, self.langs).join(" ");
+        let k = street_key_text(name, self.langs);
         self.keys.id(&k)
+    }
+    /// Uses the precomputed key when the languages match.
+    fn place_key(&mut self, p: &Place, first_name: bool) -> u32 {
+        match p.keys.as_deref() {
+            Some((langs, ks, kn)) if *langs == self.langs => self.keys.id(if first_name { kn } else { ks }),
+            _ => self.street_key(if first_name { &p.names[0] } else { &p.street }),
+        }
     }
 
     pub fn add_register_street(&mut self, s: RegisterStreet) {
@@ -308,7 +333,7 @@ impl Builder {
         let postcode = self.strs.id(&p.postcode);
         if !p.housenumber.is_empty() && !p.street.is_empty() && p.housenumber.len() <= 24 {
             self.stats.houses_seen += 1;
-            let key = self.street_key(&p.street);
+            let key = self.place_key(p, false);
             let (street, hn) = (self.strs.id(&p.street), self.strs.id(p.housenumber.trim()));
             self.houses.push(House { key, street, adm, postcode, hn, x, y });
         }
@@ -319,7 +344,7 @@ impl Builder {
         let span = p.bbox.map(|b| ((b[2] - b[0]).abs() + (b[1] - b[3]).abs()) as f32).unwrap_or(0.0);
         let names: Vec<u32> = p.names.iter().map(|n| self.strs.id(n)).collect();
         if p.kind == Kind::Street {
-            let key = self.street_key(&p.names[0]);
+            let key = self.place_key(p, true);
             let city = self.adms[adm as usize][0];
             let mut target = self.street_at.get(&(key, city, postcode)).copied();
             if target.is_none() {

@@ -531,15 +531,22 @@ fn place(mut p: RawPlace) -> Option<Place> {
         atype,
         lang_names,
         lines,
+        keys: None,
     })
+}
+
+fn ready(mut p: Place) -> Event {
+    let cc = if p.cc.is_empty() { "xx" } else { p.cc.as_str() };
+    p.precompute_keys(crate::text::country_langs(cc));
+    Event::Place(p)
 }
 
 fn parse_line(line: &[u8], out: &mut Vec<Event>) -> bool {
     let head = &line[..line.len().min(40)];
     if find(head, b"\"Place\"") {
         match serde_json::from_slice::<PlaceLine>(line) {
-            Ok(PlaceLine { content: OneOrMany::Many(v) }) => out.extend(v.into_iter().filter_map(place).map(Event::Place)),
-            Ok(PlaceLine { content: OneOrMany::One(p) }) => out.extend(place(*p).map(Event::Place)),
+            Ok(PlaceLine { content: OneOrMany::Many(v) }) => out.extend(v.into_iter().filter_map(place).map(ready)),
+            Ok(PlaceLine { content: OneOrMany::One(p) }) => out.extend(place(*p).map(ready)),
             Err(_) => return false,
         }
     } else if find(head, b"NominatimDumpFile") {
