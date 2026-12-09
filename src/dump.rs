@@ -49,11 +49,57 @@ fn picked<'de, A: MapAccess<'de>>(mut map: A, slot: fn(&str) -> u8) -> Result<Ve
     }
     Ok(out)
 }
-#[derive(Deserialize)]
-#[serde(untagged)]
+/// A string, or anything else skipped (not `untagged`, which buffers the value first).
 enum Text {
     S(String),
-    Other(IgnoredAny),
+    Other,
+}
+impl<'de> Deserialize<'de> for Text {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Text, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Text;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any value")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Text, E> {
+                Ok(Text::S(v.to_string()))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Text, E> {
+                Ok(Text::S(v))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Text, E> {
+                Ok(Text::Other)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Text, E> {
+                Ok(Text::Other)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Text, E> {
+                Ok(Text::Other)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Text, E> {
+                Ok(Text::Other)
+            }
+            fn visit_unit<E>(self) -> Result<Text, E> {
+                Ok(Text::Other)
+            }
+            fn visit_none<E>(self) -> Result<Text, E> {
+                Ok(Text::Other)
+            }
+            fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<Text, D::Error> {
+                Text::deserialize(d)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut s: A) -> Result<Text, A::Error> {
+                while s.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(Text::Other)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Text, A::Error> {
+                while m.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(Text::Other)
+            }
+        }
+        d.deserialize_any(V)
+    }
 }
 
 const NAME: u8 = 1;
@@ -297,11 +343,32 @@ struct RawPlace {
     #[serde(default)]
     extra: Extra,
 }
-#[derive(Deserialize)]
-#[serde(untagged)]
+/// One place or a list, read in one pass (not `untagged`, which buffers the whole object first).
 enum OneOrMany {
     Many(Vec<RawPlace>),
     One(Box<RawPlace>),
+}
+impl<'de> Deserialize<'de> for OneOrMany {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<OneOrMany, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = OneOrMany;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a place or a list of places")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut s: A) -> Result<OneOrMany, A::Error> {
+                let mut v = Vec::with_capacity(s.size_hint().unwrap_or(0));
+                while let Some(p) = s.next_element()? {
+                    v.push(p);
+                }
+                Ok(OneOrMany::Many(v))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, m: A) -> Result<OneOrMany, A::Error> {
+                RawPlace::deserialize(serde::de::value::MapAccessDeserializer::new(m)).map(|p| OneOrMany::One(Box::new(p)))
+            }
+        }
+        d.deserialize_any(V)
+    }
 }
 #[derive(Deserialize)]
 struct PlaceLine {
