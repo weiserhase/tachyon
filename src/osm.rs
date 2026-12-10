@@ -868,54 +868,52 @@ pub fn read(
             let send = |seq: usize, out: Vec<Place>| {
                 let _ = tx.send((seq, out));
             };
-            each_block(
-                path,
-                &blobs[..w0],
-                threads,
-                || (),
-                |i, b, _| {
-                    let mut out = Vec::new();
-                    b.nodes(|id, x, y, tags| {
-                        if interesting(tags) {
-                            out.extend(to_place(cc, tags, b'N', id, x, y, None, areas, langs));
-                        }
-                    });
-                    send(i, out);
-                },
-            )?;
-            each_block(
-                path,
-                &blobs[w0..r0],
-                threads,
-                || (),
-                |i, b, _| {
-                    let mut out = Vec::new();
-                    let mut some = Vec::new();
-                    b.ways(|id, tags, refs| {
-                        if !interesting(tags) {
-                            return;
-                        }
-                        some.clear();
-                        sample(refs, &mut some);
-                        let pts: Vec<(i32, i32)> = some.iter().filter_map(|&r| point(r)).collect();
-                        if pts.is_empty() {
-                            return;
-                        }
-                        let mut bb = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
-                        for p in &pts {
-                            bb = [bb[0].min(p.0), bb[1].min(p.1), bb[2].max(p.0), bb[3].max(p.1)];
-                        }
-                        // a street's point is a node on it, a building's the middle of its box (widen to i64 to avoid i32 overflow near +/-180 deg)
-                        let (x, y) = if tag(tags, "highway").is_empty() {
-                            (((bb[0] as i64 + bb[2] as i64) / 2) as i32, ((bb[1] as i64 + bb[3] as i64) / 2) as i32)
-                        } else {
-                            pts[pts.len() / 2]
-                        };
-                        out.extend(to_place(cc, tags, b'W', id, x, y, Some(bb), areas, langs));
-                    });
-                    send(w0 + i, out);
-                },
-            )?;
+            // (in rounds of 64 blocks: a slow block holds back at most one round of later batches)
+            let rounds = |from: usize, to: usize, work: &(dyn Fn(usize, &Block) + Sync)| -> io::Result<()> {
+                let mut at = from;
+                while at < to {
+                    let end = (at + 64).min(to);
+                    each_block(path, &blobs[at..end], threads, || (), |i, b, _| work(at + i, b))?;
+                    at = end;
+                }
+                Ok(())
+            };
+            rounds(0, w0, &|seq, b| {
+                let mut out = Vec::new();
+                b.nodes(|id, x, y, tags| {
+                    if interesting(tags) {
+                        out.extend(to_place(cc, tags, b'N', id, x, y, None, areas, langs));
+                    }
+                });
+                send(seq, out);
+            })?;
+            rounds(w0, r0, &|seq, b| {
+                let mut out = Vec::new();
+                let mut some = Vec::new();
+                b.ways(|id, tags, refs| {
+                    if !interesting(tags) {
+                        return;
+                    }
+                    some.clear();
+                    sample(refs, &mut some);
+                    let pts: Vec<(i32, i32)> = some.iter().filter_map(|&r| point(r)).collect();
+                    if pts.is_empty() {
+                        return;
+                    }
+                    let mut bb = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
+                    for p in &pts {
+                        bb = [bb[0].min(p.0), bb[1].min(p.1), bb[2].max(p.0), bb[3].max(p.1)];
+                    }
+                    // a street's point is a node on it, a building's the middle of its box (widen to i64 to avoid i32 overflow near +/-180 deg)
+                    let (x, y) = if tag(tags, "highway").is_empty() {
+                        (((bb[0] as i64 + bb[2] as i64) / 2) as i32, ((bb[1] as i64 + bb[3] as i64) / 2) as i32)
+                    } else {
+                        pts[pts.len() / 2]
+                    };
+                    out.extend(to_place(cc, tags, b'W', id, x, y, Some(bb), areas, langs));
+                });
+                send(seq, out);
+            })?;
             // states and counties as places of their own
             let mut out = Vec::new();
             for a in areas.areas.iter().filter(|a| matches!(a.level, 4 | 6)) {
