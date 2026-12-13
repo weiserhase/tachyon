@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tachyon geocoder</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='%232b6cd4'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;font:14px/1.4 system-ui,sans-serif;color:#1d2330}
+#app{display:flex;height:100%}
+#side{width:400px;min-width:0;display:flex;flex-direction:column;border-right:1px solid #d9dde5;background:#fafbfc}
+#map{flex:1;background:#e8ecf1;display:flex;align-items:center;justify-content:center;color:#4a5263}
+header{padding:12px;border-bottom:1px solid #d9dde5}
+h1{font-size:15px;margin:0 0 8px;display:flex;justify-content:space-between;align-items:baseline}
+h1 small{font-weight:400;color:#7a8294;font-size:11px}
+.row{display:flex;gap:6px}
+#q{flex:1;min-width:0;padding:9px 10px;font-size:16px;border:1px solid #b8c0cc;border-radius:6px}
+#q:focus{outline:2px solid #2b6cd4;border-color:transparent}
+#clear{border:1px solid #b8c0cc;background:#fff;border-radius:6px;padding:0 10px;cursor:pointer;color:#4a5263}
+.opts{display:flex;flex-wrap:wrap;gap:4px 12px;align-items:center;margin-top:8px;font-size:12px;color:#4a5263}
+.opts select{font-size:12px}
+.opts label{white-space:nowrap}
+#stat{font-size:12px;color:#4a5263;margin-top:6px;min-height:17px;font-variant-numeric:tabular-nums}
+#stat.err{color:#b42318}
+#hint{font-size:12px;color:#7a8294;padding:10px 12px}
+#hint kbd{font:11px ui-monospace,monospace;border:1px solid #c9ced8;border-bottom-width:2px;border-radius:3px;padding:0 4px;background:#fff}
+ol{list-style:none;margin:0;padding:0;overflow:auto;flex:1}
+li{padding:8px 12px;border-bottom:1px solid #eceff3;cursor:pointer;display:flex;gap:8px}
+li:hover{background:#f0f4fb}
+li.on{background:#e7effc;box-shadow:inset 3px 0 #2b6cd4}
+li .i{color:#7a8294;font-variant-numeric:tabular-nums;min-width:18px}
+li .b{min-width:0;flex:1}
+.n{font-weight:600;overflow-wrap:anywhere}.d{color:#4a5263;font-size:12px}.k{color:#7a8294;font-size:11px;font-variant-numeric:tabular-nums}
+.k button{font-size:11px;border:0;background:none;color:#2b6cd4;cursor:pointer;padding:0 0 0 4px}
+footer{padding:6px 12px;font-size:11px;color:#7a8294;border-top:1px solid #d9dde5}
+@media(max-width:700px){#app{flex-direction:column-reverse}#side{width:auto;height:55%;border-right:0;border-top:1px solid #d9dde5}#map{flex:1}}
+</style>
+</head>
+<body>
+<div id="app">
+<div id="side">
+<header>
+<h1>Tachyon geocoder <small id="ver"></small></h1>
+<div class="row">
+<input id="q" type="text" placeholder="Search an address, place or POI…" autocomplete="off" spellcheck="false" autofocus>
+<button id="clear" title="Clear (Esc)">✕</button>
+</div>
+<div class="opts">
+<label title="Prefer results near the map centre"><input type="checkbox" id="bias" checked> bias to map</label>
+<label title="Estimate house numbers missing from the data along the street"><input type="checkbox" id="interp"> interpolate</label>
+<label>lang <select id="lang">
+<option value="">default</option><option>en</option><option>de</option><option>fr</option><option>it</option><option>es</option><option>pt</option><option>nl</option><option>pl</option><option>cs</option><option>sk</option><option>hu</option><option>sl</option><option>hr</option><option>ro</option><option>ru</option><option>uk</option><option>el</option><option>tr</option><option>ar</option><option>he</option><option>ja</option><option>zh</option><option>ko</option>
+</select></label>
+<label>limit <select id="limit"><option>5</option><option selected>10</option><option>20</option><option>50</option></select></label>
+<label title="Reverse lookup search radius">radius <select id="radius"><option value="0.1">100 m</option><option value="0.5">500 m</option><option value="1" selected>1 km</option><option value="5">5 km</option></select></label>
+</div>
+<div id="stat"></div>
+</header>
+<ol id="res"></ol>
+<div id="hint">Type to search, or click the map for a reverse lookup.<br><kbd>↑</kbd> <kbd>↓</kbd> pick a result · <kbd>Enter</kbd> go to it · <kbd>Esc</kbd> clear</div>
+<footer id="foot">…</footer>
+</div>
+<div id="map"></div>
+</div>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const S = {map: null, layer: null, ctl: null, seq: 0, pin: null, feats: [], marks: [], sel: -1, timer: 0, mode: '',
+  sid: Math.floor(Math.random() * 2 ** 31)}; // session=: the server drops this tab's older queued keystrokes when busy
+
+// ---------- map ----------
+if (window.L) {
+  S.map = L.map('map', {zoomControl: true}).setView([48.2, 16.37], 5);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 19, attribution: '&copy; OpenStreetMap contributors'}).addTo(S.map);
+  S.layer = L.layerGroup().addTo(S.map);
+  S.map.on('click', e => reverse(e.latlng.lat, e.latlng.lng));
+  S.map.on('moveend', saveHash);
+} else {
+  $('map').textContent = 'The map could not load (Leaflet or tiles unreachable). Search still works.';
+  $('bias').checked = false; $('bias').disabled = true;
+}
+
+// ---------- formatting ----------
+function label(p) {
+  const street = [p.street, p.housenumber].filter(Boolean).join(' ');
+  const place = [p.postcode, p.city || p.district || p.county].filter(Boolean).join(' ');
+  const name = p.name || street || place || p.state || p.country || '(unnamed)';
+  const rest = [p.name ? street : '', p.locality && p.locality !== p.city ? p.locality : '', place, p.state, p.country]
+    .filter(x => x && x !== name);
+  const kind = [p.type, p.osm_key && p.osm_value && p.osm_key + '=' + p.osm_value].filter(Boolean).join(' · ');
+  return {name, desc: [...new Set(rest)].join(', '), kind};
+}
+function dist(a, b) { // metres, haversine
+  const r = Math.PI / 180, dLat = (b[0] - a[0]) * r, dLon = (b[1] - a[1]) * r;
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(a[0] * r) * Math.cos(b[0] * r) * Math.sin(dLon / 2) ** 2;
+  return 12742000 * Math.asin(Math.sqrt(h));
+}
+const fmtDist = m => m < 1000 ? Math.round(m) + ' m' : (m / 1000).toFixed(m < 10000 ? 1 : 0) + ' km';
+function setStat(text, err) { $('stat').textContent = text; $('stat').className = err ? 'err' : ''; }
+
+// ---------- requests ----------
+async function call(path, params, opts) {
+  const s = ++S.seq;
+  if (S.ctl) S.ctl.abort();
+  S.ctl = new AbortController();
+  const t0 = performance.now();
+  try {
+    const r = await fetch(path + '?' + new URLSearchParams(params), {signal: S.ctl.signal});
+    let body = null;
+    try { body = await r.json(); } catch (_) {}
+    if (s !== S.seq) return;
+    const ms = performance.now() - t0;
+    if (!r.ok) {
+      setStat(`HTTP ${r.status}` + (body && body.message ? ` · ${body.message}` : ''), true);
+      show([], opts);
+      return;
+    }
+    const fs = body && Array.isArray(body.features) ? body.features : [];
+    const us = r.headers.get('X-Search-Micros'), sh = r.headers.get('X-Shards');
+    setStat(`${fs.length} result${fs.length === 1 ? '' : 's'}` +
+      (us ? ` · server ${(us / 1000).toFixed(2)} ms` : '') + ` · round trip ${ms.toFixed(0)} ms` +
+      (sh ? ` · shards ${sh}` : ''));
+    show(fs, opts);
+  } catch (e) {
+    if (e.name !== 'AbortError' && s === S.seq) setStat('Request failed: ' + e.message, true);
+  }
+}
+
+// ---------- results ----------
+function show(fs, opts = {}) {
+  S.feats = fs; S.marks = []; S.sel = -1;
+  const ol = $('res');
+  ol.replaceChildren();
+  $('hint').hidden = fs.length > 0 || S.mode !== '';
+  if (S.layer) S.layer.clearLayers();
+  fs.forEach((f, i) => {
+    const [lon, lat] = f.geometry.coordinates;
+    const l = label(f.properties || {});
+    const li = document.createElement('li');
+    li.innerHTML = '<span class="i"></span><div class="b"><div class="n"></div><div class="d"></div><div class="k"></div></div>';
+    li.querySelector('.i').textContent = i + 1;
+    li.querySelector('.n').textContent = l.name;
+    li.querySelector('.d').textContent = l.desc;
+    const k = li.querySelector('.k');
+    k.textContent = [l.kind, `${lat.toFixed(5)}, ${lon.toFixed(5)}`, S.pin ? fmtDist(dist(S.pin, [lat, lon])) + ' away' : ''].filter(Boolean).join(' · ');
+    const cp = document.createElement('button');
+    cp.textContent = 'copy'; cp.title = 'Copy lat,lon';
+    cp.onclick = ev => { ev.stopPropagation(); navigator.clipboard && navigator.clipboard.writeText(`${lat.toFixed(6)},${lon.toFixed(6)}`).then(() => { cp.textContent = 'copied'; setTimeout(() => cp.textContent = 'copy', 1200); }); };
+    k.appendChild(cp);
+    li.onclick = () => select(i, true);
+    ol.appendChild(li);
+    if (S.map) {
+      const m = L.circleMarker([lat, lon], style(i, false)).bindTooltip(`${i + 1}. ${l.name}`).addTo(S.layer);
+      m.on('click', ev => { L.DomEvent.stopPropagation(ev); select(i, true); });
+      S.marks.push(m);
+    }
+  });
+  if (S.map && S.pin) L.circleMarker(S.pin, {radius: 13, color: '#111', weight: 3, fill: false, interactive: false})
+    .bindTooltip('clicked point', {permanent: false}).addTo(S.layer);
+  if (!S.map || !fs.length) return;
+  if (opts.fit) select(0, true);
+  else if (!opts.reverse && !S.map.getBounds().contains(ll(fs[0]))) {
+    setStat($('stat').textContent + ' · #1 is outside the view, press Enter to go there');
+  }
+}
+const ll = f => [f.geometry.coordinates[1], f.geometry.coordinates[0]];
+const style = (i, on) => ({radius: on ? 10 : i ? 7 : 8, color: '#fff', weight: 2, opacity: 1,
+  fillColor: on ? '#e8590c' : i ? '#3b6fc4' : '#1747a6', fillOpacity: .95});
+function select(i, zoom) {
+  if (i < 0 || i >= S.feats.length) return;
+  const items = $('res').children;
+  if (S.sel >= 0 && items[S.sel]) { items[S.sel].classList.remove('on'); S.marks[S.sel] && S.marks[S.sel].setStyle(style(S.sel, false)); }
+  S.sel = i;
+  items[i].classList.add('on');
+  items[i].scrollIntoView({block: 'nearest'});
+  const m = S.marks[i];
+  if (!m) return;
+  m.setStyle(style(i, true)).bringToFront().openTooltip();
+  if (!zoom) return;
+  const f = S.feats[i], ext = f.properties && f.properties.extent;
+  if (ext && ext.length === 4) S.map.fitBounds([[ext[1], ext[0]], [ext[3], ext[2]]], {maxZoom: 18, padding: [30, 30]});
+  else S.map.setView(ll(f), Math.max(S.map.getZoom(), 17));
+}
+
+// ---------- actions ----------
+function search(fit) {
+  clearTimeout(S.timer);
+  const q = $('q').value.trim();
+  S.pin = null;
+  S.mode = q ? 'search' : '';
+  saveHash();
+  if (!q) { S.seq++; if (S.ctl) S.ctl.abort(); show([]); setStat(''); return; }
+  const p = {q, limit: $('limit').value, session: S.sid};
+  if ($('lang').value) p.lang = $('lang').value;
+  if ($('interp').checked) p.interpolate = 1;
+  if (S.map && $('bias').checked) {
+    const c = S.map.getCenter();
+    Object.assign(p, {lat: c.lat.toFixed(5), lon: c.lng.toFixed(5), zoom: Math.round(S.map.getZoom())});
+  }
+  call('/api', p, {fit});
+}
+function reverse(lat, lon) {
+  clearTimeout(S.timer);
+  S.pin = [lat, lon];
+  S.mode = 'reverse';
+  const p = {lat: lat.toFixed(6), lon: lon.toFixed(6), limit: Math.min(+$('limit').value, 10), radius: $('radius').value};
+  if ($('lang').value) p.lang = $('lang').value;
+  setStat(`Reverse at ${p.lat}, ${p.lon}…`);
+  call('/reverse', p, {reverse: true});
+}
+const later = () => { clearTimeout(S.timer); S.timer = setTimeout(() => search(false), 150); };
+
+$('q').addEventListener('input', later);
+$('q').addEventListener('keydown', e => {
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    if (!S.feats.length) return;
+    const n = S.feats.length;
+    select(S.sel < 0 ? (e.key === 'ArrowDown' ? 0 : n - 1) : (S.sel + (e.key === 'ArrowDown' ? 1 : n - 1)) % n, false);
+  } else if (e.key === 'Enter') {
+    e.preventDefault();
+    if (S.sel >= 0) select(S.sel, true);
+    else search(true);
+  } else if (e.key === 'Escape') {
+    $('q').value = ''; search(false);
+  }
+});
+$('clear').onclick = () => { $('q').value = ''; search(false); $('q').focus(); };
+['lang', 'limit', 'interp', 'bias'].forEach(id => $(id).addEventListener('change', () =>
+  S.mode === 'reverse' && S.pin ? reverse(S.pin[0], S.pin[1]) : search(false)));
+$('radius').addEventListener('change', () => S.mode === 'reverse' && S.pin && reverse(S.pin[0], S.pin[1]));
+
+// ---------- shareable URL: #q=…&map=zoom/lat/lon ----------
+function saveHash() {
+  const h = new URLSearchParams();
+  const q = $('q').value.trim();
+  if (q) h.set('q', q);
+  if (S.map) { const c = S.map.getCenter(); h.set('map', `${S.map.getZoom()}/${c.lat.toFixed(4)}/${c.lng.toFixed(4)}`); }
+  history.replaceState(null, '', '#' + h.toString());
+}
+function loadHash() {
+  const h = new URLSearchParams(location.hash.slice(1));
+  const m = (h.get('map') || '').split('/').map(Number);
+  if (S.map && m.length === 3 && m.every(Number.isFinite)) S.map.setView([m[1], m[2]], m[0]);
+  if (h.get('q') && h.get('q') !== $('q').value.trim()) { $('q').value = h.get('q'); search(false); }
+}
+loadHash();
+window.addEventListener('hashchange', loadHash); // replaceState in saveHash does not fire this
+
+// ---------- footer ----------
+Promise.all([
+  fetch('/status').then(r => r.json()).catch(() => null),
+  fetch('/health').then(r => r.json()).catch(() => null),
+]).then(([st, he]) => {
+  const parts = [];
+  parts.push(st ? 'Status ' + String(st.status || 'ok').toLowerCase() : 'Status unavailable');
+  if (st && st.import_date) parts.push('data ' + st.import_date);
+  const ix = he && he.index;
+  if (ix) {
+    if (Array.isArray(ix.shards)) parts.push(ix.shards.length + ' shards');
+    if (ix.entries) parts.push((ix.entries / 1e6).toFixed(1) + ' M entries');
+  }
+  parts.push('Data © OpenStreetMap contributors (ODbL)');
+  $('foot').textContent = parts.join(' · ');
+});
+</script>
+</body>
+</html>

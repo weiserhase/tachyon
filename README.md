@@ -180,6 +180,10 @@ Point any existing Photon client at Tachyon without changing request or response
 | `GET /health` | none | `503` while hot sections warm, `200` once ready, with shard list and recent latency percentiles. |
 | `GET /metrics` | none | Prometheus counters and histograms (`tachyon_requests_total`, per-stage CPU seconds, shed counts, shard hits). Keep internal behind your reverse proxy. |
 
+### Test page
+
+[web/index.html](web/index.html) is a single-file map page for trying a server by hand: search as you type, click the map for a reverse lookup, keyboard navigation, and shareable links (`#q=…&map=zoom/lat/lon`). It calls `/api`, `/reverse`, `/status` and `/health` on its own origin, so serve it from the same host as the API, for example with [web/nginx.conf](web/nginx.conf). Leaflet and the map tiles load from unpkg.com and tile.openstreetmap.org; search still works without them.
+
 ### Server flags (`tachyon serve`)
 
 | Flag | Default | Purpose |
